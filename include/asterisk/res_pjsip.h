@@ -145,6 +145,12 @@ struct ast_sip_transport_volte {
 	/*! cnonce + nc from REGISTER */
 	char cnonce[256];
 	uint32_t nc;
+	/*! Re-registration (3GPP TS 33.203 clause 7.4): new SPIs and a new port-c offered in the
+	 * re-REGISTER's Security-Client while the current SAs stay in use. A 401 to it moves to new
+	 * SAs built from these (port-s is kept); any final response drops the offer. */
+	pj_bool_t rereg_pending;
+	int rereg_port_c;
+	uint32_t rereg_spi_c, rereg_spi_s;
 };
 
 /*!

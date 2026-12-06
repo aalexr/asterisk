@@ -976,6 +976,8 @@ static pj_status_t volte_registration_client(struct sip_outbound_registration_cl
 
 		/* FALL THROUGH */
 	case VOLTE_STATE_RESYNC:
+		/* A resync allocates its own ports and SPIs below. */
+		transport_state->volte.rereg_pending = PJ_FALSE;
 		/* If given port range is invalid or not given, use this range. */
 		if (transp->sec_port_c_min > transp->sec_port_c_max ||
 		    transp->sec_port_c_min < 1024 || transp->sec_port_c_min > 65534 ||
@@ -1065,6 +1067,13 @@ static pj_status_t volte_registration_client(struct sip_outbound_registration_cl
 		}
 		if (client_state->volte_state == VOLTE_STATE_UNREGISTER) {
 			volte_expires_0(tdata);
+		}
+		/* Re-REGISTER: offer new SPIs and port-c (TS 33.203 clause 7.4) instead of repeating
+		 * the Security-Client of the initial registration. If that fails, the cloned header is
+		 * sent as before. */
+		if (client_state->volte_state == VOLTE_STATE_REREGISTER &&
+		    volte_offer_rereg_security(transport_state, transp->sec_port_c_min, transp->sec_port_c_max, tdata)) {
+			transport_state->volte.rereg_pending = PJ_FALSE;
 		}
 
 		/* We drop the old message and hold the reference for the new message. */
@@ -1569,6 +1578,9 @@ static int volte_set_transport_state(struct sip_outbound_registration_client_sta
 	ao2_lock(transport_state);
 
 	transport_state->volte.registered = registered;
+	/* A final response ends a re-registration's offer of new SAs: on a 200 without a challenge
+	 * the current SAs stay, on a failure the next attempt is a fresh registration. */
+	transport_state->volte.rereg_pending = PJ_FALSE;
 	ret = 0;
 out:
 	if (transport_state)
