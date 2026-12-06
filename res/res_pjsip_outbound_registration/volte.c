@@ -531,6 +531,9 @@ pj_status_t volte_reset_transport(struct ast_sip_transport_state *transport_stat
 {
 	pj_status_t status;
 
+	/* A fresh registration drops any re-registration offer. */
+	transport_state->volte.rereg_pending = PJ_FALSE;
+
 	/* Cleanup IPSec transform. */
 	volte_cleanup_xfrm(transport_state);
 
@@ -632,34 +635,129 @@ pj_status_t volte_add_security_client(struct ast_sip_transport_state *transport_
 	return PJ_SUCCESS;
 }
 
+/* Offer new SAs in a re-REGISTER (3GPP TS 33.203 clause 7.4, TS 24.229 clause 5.1.1.4.1).
+ *
+ * The re-REGISTER is sent over the current SAs, but its Security-Client must carry new SPIs and
+ * a new protected client port (port-c); the protected server port (port-s) stays the same.
+ * Resending the Security-Client of the initial registration (same SPIs and ports) is refused by
+ * some P-CSCFs: Telefonica DE (Mavenir) answers every such refresh with 503 "RegSessCtx reject
+ * it" + Retry-After, while MTS accepts it.
+ *
+ * The values are only stored as pending. If the network challenges the re-REGISTER (401),
+ * volte_set_transport() replaces the current SAs with ones built from them. If it answers 200
+ * directly, the current SAs stay and the offer is dropped (the larval SPIs simply expire). */
+pj_status_t volte_offer_rereg_security(struct ast_sip_transport_state *transport_state, int port_c_min,
+				       int port_c_max, pjsip_tx_data *tdata)
+{
+	struct sockaddr_storage any;
+	pj_sockaddr any_pj;
+	uint32_t spi_c = 0, spi_s = 0;
+	int port_c, port_s, i;
+	pj_status_t status;
+
+	port_s = pj_sockaddr_get_port(&transport_state->volte.local_addr_s);
+	port_c = pj_sockaddr_get_port(&transport_state->volte.local_addr_c);
+	if (!port_s || !port_c) {
+		ast_log(LOG_WARNING, "VoLTE: no current SAs, not offering new ones in re-REGISTER.\n");
+		return -EINVAL;
+	}
+	/* Next port in the configured range, as the initial registration cycles them. */
+	if (++port_c > port_c_max || port_c < port_c_min)
+		port_c = port_c_min;
+
+	/* Allocate SPIs the same way as volte_alloc_spi() does for an initial registration. They
+	 * must differ from the current ones, which stay installed until a challenge. */
+	memset(&any_pj, 0, sizeof(any_pj));
+	any_pj.addr.sa_family = PJ_AF_INET;
+	copy_pj_sockaddr_to_sockaddr_storage(&any_pj, &any);
+	for (i = 0; i < 3; i++) {
+		status = xfrm_spi_alloc(g_mnl_socket, 2342, &spi_c, (const struct sockaddr *)&any,
+					(const struct sockaddr *)&any);
+		if (status)
+			goto failed;
+		status = xfrm_spi_alloc(g_mnl_socket, 2342, &spi_s, (const struct sockaddr *)&any,
+					(const struct sockaddr *)&any);
+		if (status)
+			goto failed;
+		if (spi_c != spi_s && spi_c != transport_state->volte.local_spi_c &&
+		    spi_c != transport_state->volte.local_spi_s && spi_s != transport_state->volte.local_spi_c &&
+		    spi_s != transport_state->volte.local_spi_s)
+			break;
+	}
+	if (i == 3) {
+		ast_log(LOG_WARNING, "VoLTE: could not allocate new SPIs for re-REGISTER.\n");
+		return -EAGAIN;
+	}
+
+	status = add_security_client_hdr(tdata, g_ipsec_alg,
+					 (transport_state->volte.offer_encryption) ? g_ipsec_ealg : g_ipsec_ealg_null,
+					 spi_c, spi_s, port_c, port_s);
+	if (status)
+		return status;
+
+	transport_state->volte.rereg_port_c = port_c;
+	transport_state->volte.rereg_spi_c = spi_c;
+	transport_state->volte.rereg_spi_s = spi_s;
+	transport_state->volte.rereg_pending = PJ_TRUE;
+	ast_log(LOG_NOTICE, "VoLTE: re-REGISTER offers new SAs (spi-c=%u, spi-s=%u, port-c=%d, port-s=%d)\n",
+		spi_c, spi_s, port_c, port_s);
+
+	return PJ_SUCCESS;
+
+failed:
+	ast_log(LOG_WARNING, "VoLTE: failed to allocate SPIs for re-REGISTER.\n");
+	return status;
+}
+
 /* Set new transport and set IPSec transformations */
 pj_status_t volte_set_transport(struct ast_sip_transport_state *transport_state, pjsip_tx_data *tdata,
 				const pj_str_t *alg, const pj_str_t *ealg, uint8_t *ik, uint8_t *ck, uint32_t remote_spi_c,
 				uint32_t remote_spi_s, uint16_t remote_port_c, uint16_t remote_port_s)
 {
 	int local_port_c, local_port_s;
+	pj_bool_t rereg = transport_state->volte.rereg_pending;
 	pj_status_t status;
 
-	/* Cleanup IPSec transform. */
+	/* Cleanup IPSec transform. This still uses the current SPIs and addresses, so on a
+	 * re-registration it removes the old SAs before the pending ones are taken over below. */
 	volte_cleanup_xfrm(transport_state);
 
 	/* Get addresses from current transport and replace the local ports. */
 	local_port_c = pj_sockaddr_get_port(&transport_state->volte.local_addr_c);
 	local_port_s = pj_sockaddr_get_port(&transport_state->volte.local_addr_s);
+	if (rereg) {
+		/* Challenged re-REGISTER (TS 33.203 clause 7.4): the new SAs use the SPIs and port-c
+		 * offered in its Security-Client; port-s stays. The old SAs were deleted above
+		 * (break-before-make: the P-CSCF opens new connections over the new SAs). */
+		ast_log(LOG_NOTICE, "VoLTE: re-registration challenged, moving to new SAs "
+			"(port-c %d -> %d, spi-c=%u, spi-s=%u)\n", local_port_c, transport_state->volte.rereg_port_c,
+			transport_state->volte.rereg_spi_c, transport_state->volte.rereg_spi_s);
+		local_port_c = transport_state->volte.rereg_port_c;
+		transport_state->volte.local_port_c = local_port_c;
+		transport_state->volte.local_spi_c = transport_state->volte.rereg_spi_c;
+		transport_state->volte.local_spi_s = transport_state->volte.rereg_spi_s;
+		transport_state->volte.rereg_pending = PJ_FALSE;
+	}
 	memcpy(&transport_state->volte.local_addr_c, &tdata->tp_info.transport->local_addr, sizeof(pj_sockaddr));
 	memcpy(&transport_state->volte.local_addr_s, &tdata->tp_info.transport->local_addr, sizeof(pj_sockaddr));
-	memcpy(&transport_state->volte.local_addr_orig, &tdata->tp_info.transport->factory->local_addr, sizeof(pj_sockaddr));
-	if (transport_state->volte.local_addr_orig.addr.sa_family == PJ_AF_INET6) {
-		memset(&transport_state->volte.local_addr_orig.ipv6.sin6_addr, 0,
-		       sizeof(transport_state->volte.local_addr_orig.ipv6.sin6_addr));
-	} else {
-		memset(&transport_state->volte.local_addr_orig.ipv4.sin_addr, 0,
-		       sizeof(transport_state->volte.local_addr_orig.ipv4.sin_addr));
+	/* The original (unprotected) addresses are kept from the initial registration: on a
+	 * re-registration this transport and its factory are already on the protected ports. */
+	if (!rereg) {
+		memcpy(&transport_state->volte.local_addr_orig, &tdata->tp_info.transport->factory->local_addr, sizeof(pj_sockaddr));
+		if (transport_state->volte.local_addr_orig.addr.sa_family == PJ_AF_INET6) {
+			memset(&transport_state->volte.local_addr_orig.ipv6.sin6_addr, 0,
+			       sizeof(transport_state->volte.local_addr_orig.ipv6.sin6_addr));
+		} else {
+			memset(&transport_state->volte.local_addr_orig.ipv4.sin_addr, 0,
+			       sizeof(transport_state->volte.local_addr_orig.ipv4.sin_addr));
+		}
 	}
 
 	memcpy(&transport_state->volte.remote_addr_c, &tdata->tp_info.dst_addr, sizeof(pj_sockaddr));
 	memcpy(&transport_state->volte.remote_addr_s, &tdata->tp_info.dst_addr, sizeof(pj_sockaddr));
-	memcpy(&transport_state->volte.remote_addr_orig, &tdata->tp_info.dst_addr, sizeof(pj_sockaddr));
+	if (!rereg) {
+		memcpy(&transport_state->volte.remote_addr_orig, &tdata->tp_info.dst_addr, sizeof(pj_sockaddr));
+	}
 	pj_sockaddr_set_port(&transport_state->volte.local_addr_c, local_port_c);
 	pj_sockaddr_set_port(&transport_state->volte.local_addr_s, local_port_s);
 	pj_sockaddr_set_port(&transport_state->volte.remote_addr_c, remote_port_c);
@@ -858,7 +956,13 @@ pj_status_t volte_add_security_verify(struct ast_sip_transport_state *transport_
 {
 	const pj_str_t security = { transport_state->volte.security_server,
 				    strlen(transport_state->volte.security_server)};
+	pjsip_hdr *hdr;
 	pj_status_t status;
+
+	/* A challenged re-REGISTER already carries the Security-Verify of the current SAs: replace
+	 * it with the new Security-Server, never send both. */
+	while ((hdr = pjsip_msg_find_hdr_by_name(tdata->msg, &STR_SECURITY_VERIFY, NULL)))
+		pj_list_erase(hdr);
 
 	status = add_value_string_hdr(tdata, &STR_SECURITY_VERIFY, &security);
 	if (status)
@@ -1116,9 +1220,14 @@ pj_status_t volte_get_p_associated_uri(struct ast_sip_transport_state *transport
 /* Add P-Access-Network-Info to header. */
 pj_status_t volte_add_p_access_network_info(pjsip_tx_data *tdata, char *info)
 {
+	pjsip_hdr *hdr;
 	pj_status_t status;
 
 	const pj_str_t info_str = { info, strlen(info) };
+
+	/* A challenged re-REGISTER already carries it (cloned from the last REGISTER): keep one. */
+	while ((hdr = pjsip_msg_find_hdr_by_name(tdata->msg, &STR_P_ACCESS_NETWORK_INFO, NULL)))
+		pj_list_erase(hdr);
 
 	/* "P-Access-Network-Info" */
 	status = add_value_string_hdr(tdata, &STR_P_ACCESS_NETWORK_INFO, &info_str);

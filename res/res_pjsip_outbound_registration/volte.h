@@ -27,6 +27,8 @@ pj_status_t volte_reset_transport(struct ast_sip_transport_state *transport_stat
 pj_status_t volte_reset_transport_factory(struct ast_sip_transport_state *transport_state);
 pj_status_t volte_alloc_transport(struct ast_sip_transport_state *transport_state);
 pj_status_t volte_add_security_client(struct ast_sip_transport_state *transport_state, pjsip_tx_data *tdata);
+pj_status_t volte_offer_rereg_security(struct ast_sip_transport_state *transport_state, int port_c_min,
+				       int port_c_max, pjsip_tx_data *tdata);
 pj_status_t volte_set_transport(struct ast_sip_transport_state *transport_state, pjsip_tx_data *tdata,
 				const pj_str_t *alg, const pj_str_t *ealg, uint8_t *ik, uint8_t *ck, uint32_t remote_spi_c,
 				uint32_t remote_spi_s, uint16_t remote_port_c, uint16_t remote_port_s);
