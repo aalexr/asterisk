@@ -139,6 +139,32 @@
 			<ref type="function">PJSIP_SEND_SESSION_REFRESH</ref>
 		</see-also>
 	</function>
+	<function name="PJSIP_ANSWER_PREFER" language="en_US">
+		<synopsis>
+			W/O: Put codecs first in the not yet sent SDP answer of an incoming call.
+		</synopsis>
+		<syntax>
+			<parameter name="media" required="true">
+				<para>types of media (<literal>audio</literal> or <literal>video</literal>)</para>
+			</parameter>
+		</syntax>
+		<description>
+			<para>Moves the listed codecs (allow syntax, e.g. <literal>amrwb</literal>) to the
+			front of the SDP answer to the initial INVITE of an incoming call and rebuilds the
+			answer. The set of answered codecs is not changed: codecs that are not in the
+			answer are ignored. This only works while the answer has not been sent, e.g. when
+			the provisional responses carried no SDP; afterwards it does nothing.</para>
+			<para>Typical use: from a Dial() <literal>U()</literal> subroutine on the answered
+			callee, through <replaceable>MASTER_CHANNEL</replaceable>, so the caller is answered
+			with the codec the callee uses and the call is bridged without transcoding.</para>
+			<example title="Answer the caller with the callee's codec">
+			 same => n,Set(MASTER_CHANNEL(PJSIP_ANSWER_PREFER(audio))=amrwb)
+			</example>
+		</description>
+		<see-also>
+			<ref type="function">PJSIP_MEDIA_OFFER</ref>
+		</see-also>
+	</function>
 	<function name="PJSIP_DTMF_MODE" language="en_US">
 		<since>
 			<version>13.18.0</version>

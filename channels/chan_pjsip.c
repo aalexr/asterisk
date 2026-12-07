@@ -3276,6 +3276,11 @@ static struct ast_custom_function media_offer_function = {
 	.write = pjsip_acf_media_offer_write
 };
 
+static struct ast_custom_function answer_prefer_function = {
+	.name = "PJSIP_ANSWER_PREFER",
+	.write = pjsip_acf_answer_prefer_write
+};
+
 static struct ast_custom_function dtmf_mode_function = {
 	.name = "PJSIP_DTMF_MODE",
 	.read = pjsip_acf_dtmf_mode_read,
@@ -3334,6 +3339,11 @@ static int load_module(void)
 
 	if (ast_custom_function_register(&media_offer_function)) {
 		ast_log(LOG_WARNING, "Unable to register PJSIP_MEDIA_OFFER dialplan function\n");
+		goto end;
+	}
+
+	if (ast_custom_function_register(&answer_prefer_function)) {
+		ast_log(LOG_WARNING, "Unable to register PJSIP_ANSWER_PREFER dialplan function\n");
 		goto end;
 	}
 
@@ -3403,6 +3413,7 @@ end:
 	ast_custom_function_unregister(&dtmf_mode_function);
 	ast_custom_function_unregister(&moh_passthrough_function);
 	ast_custom_function_unregister(&media_offer_function);
+	ast_custom_function_unregister(&answer_prefer_function);
 	ast_custom_function_unregister(&chan_pjsip_dial_contacts_function);
 	ast_custom_function_unregister(&chan_pjsip_parse_uri_function);
 	ast_custom_function_unregister(&session_refresh_function);
@@ -3435,6 +3446,7 @@ static int unload_module(void)
 	ast_custom_function_unregister(&dtmf_mode_function);
 	ast_custom_function_unregister(&moh_passthrough_function);
 	ast_custom_function_unregister(&media_offer_function);
+	ast_custom_function_unregister(&answer_prefer_function);
 	ast_custom_function_unregister(&chan_pjsip_dial_contacts_function);
 	ast_custom_function_unregister(&chan_pjsip_parse_uri_function);
 	ast_custom_function_unregister(&session_refresh_function);

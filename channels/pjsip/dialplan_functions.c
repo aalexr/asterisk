@@ -1004,6 +1004,135 @@ static int media_offer_write_av(void *obj)
 	return 0;
 }
 
+/*!
+ * \brief Serializer task of PJSIP_ANSWER_PREFER: move the given formats to the front of the
+ * pending SDP answer and rebuild it, if the answer to the initial INVITE has not been sent yet.
+ *
+ * vowifi: lets the dialplan answer an incoming call with the codec the bridged peer uses, so
+ * both legs share one format and are bridged without transcoding. The answer to an INVITE
+ * whose provisional responses carried no SDP is only negotiated when the 200 OK is built, i.e.
+ * after the callee of a Dial() has answered; until then it can still be changed.
+ *
+ * Only the order changes: formats not in the pending answer are ignored and none is removed,
+ * so the answer stays a subset of the offer and keeps each format's negotiated attributes.
+ */
+static int answer_prefer_write_av(void *obj)
+{
+	struct media_offer_data *data = obj;
+	struct ast_sip_session *session = data->session;
+	pjsip_inv_session *inv = session->inv_session;
+	pjmedia_sdp_neg_state neg_state;
+	struct ast_stream *stream;
+	const struct ast_format_cap *current;
+	struct ast_format_cap *prefer;
+	struct ast_format_cap *caps;
+	int i;
+	int j;
+	int res = 0;
+
+	if (!inv || !inv->neg || inv->role != PJSIP_ROLE_UAS || inv->state >= PJSIP_INV_STATE_CONNECTING) {
+		ast_debug(3, "%s: PJSIP_ANSWER_PREFER: not an unanswered incoming call, ignored\n",
+			ast_sip_session_get_name(session));
+		return 0;
+	}
+	neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+	if (neg_state != PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER && neg_state != PJMEDIA_SDP_NEG_STATE_WAIT_NEGO) {
+		/* An early answer (183 with SDP, preconditions) already settled the codec. */
+		ast_verb(3, "%s: PJSIP_ANSWER_PREFER(%s): SDP answer already sent (%s), unchanged\n",
+			ast_sip_session_get_name(session), data->value, pjmedia_sdp_neg_state_str(neg_state));
+		return 0;
+	}
+	if (!session->pending_media_state->topology) {
+		return 0;
+	}
+	stream = ast_stream_topology_get_first_stream_by_type(session->pending_media_state->topology,
+		data->media_type);
+	if (!stream || !(current = ast_stream_get_formats(stream)) || !ast_format_cap_count(current)) {
+		return 0;
+	}
+
+	prefer = ast_format_cap_alloc(AST_FORMAT_CAP_FLAG_DEFAULT);
+	caps = ast_format_cap_alloc(AST_FORMAT_CAP_FLAG_DEFAULT);
+	if (!prefer || !caps) {
+		ao2_cleanup(prefer);
+		ao2_cleanup(caps);
+		return -1;
+	}
+	ast_format_cap_update_by_allow_disallow(prefer, data->value, 1);
+
+	/* The preferred formats first, as the stream's own instances (they carry the attributes
+	 * negotiated from the offer, e.g. EVS br/bw, AMR mode-set), then the rest in their order. */
+	for (i = 0; i < ast_format_cap_count(prefer); ++i) {
+		struct ast_format *want = ast_format_cap_get_format(prefer, i);
+
+		for (j = 0; j < ast_format_cap_count(current); ++j) {
+			struct ast_format *have = ast_format_cap_get_format(current, j);
+
+			if (ast_format_get_codec_id(have) == ast_format_get_codec_id(want)
+				&& ast_format_cap_iscompatible_format(caps, have) == AST_FORMAT_CMP_NOT_EQUAL) {
+				ast_format_cap_append(caps, have, ast_format_cap_get_format_framing(current, have));
+			}
+			ao2_ref(have, -1);
+		}
+		ao2_ref(want, -1);
+	}
+	if (!ast_format_cap_count(caps)) {
+		ast_verb(3, "%s: PJSIP_ANSWER_PREFER(%s): none of these in the answer, unchanged\n",
+			ast_sip_session_get_name(session), data->value);
+		goto done;
+	}
+	for (j = 0; j < ast_format_cap_count(current); ++j) {
+		struct ast_format *have = ast_format_cap_get_format(current, j);
+
+		if (ast_format_cap_iscompatible_format(caps, have) == AST_FORMAT_CMP_NOT_EQUAL) {
+			ast_format_cap_append(caps, have, ast_format_cap_get_format_framing(current, have));
+		}
+		ao2_ref(have, -1);
+	}
+
+	ast_stream_set_formats(stream, caps);
+	res = ast_sip_session_regenerate_answer(session, NULL);
+	ast_verb(3, "%s: PJSIP_ANSWER_PREFER(%s): %s\n", ast_sip_session_get_name(session), data->value,
+		res ? "could not rebuild the SDP answer" : "SDP answer reordered");
+
+done:
+	ao2_ref(prefer, -1);
+	ao2_ref(caps, -1);
+	return res;
+}
+
+int pjsip_acf_answer_prefer_write(struct ast_channel *chan, const char *cmd, char *data, const char *value)
+{
+	struct ast_sip_channel_pvt *channel;
+	struct media_offer_data mdata = {
+		.value = value
+	};
+
+	if (!chan) {
+		ast_log(LOG_WARNING, "No channel was provided to %s function.\n", cmd);
+		return -1;
+	}
+
+	if (strcmp(ast_channel_tech(chan)->type, "PJSIP")) {
+		ast_log(LOG_WARNING, "Cannot call %s on a non-PJSIP channel\n", cmd);
+		return -1;
+	}
+
+	if (!strcmp(data, "audio")) {
+		mdata.media_type = AST_MEDIA_TYPE_AUDIO;
+	} else if (!strcmp(data, "video")) {
+		mdata.media_type = AST_MEDIA_TYPE_VIDEO;
+	} else {
+		ast_log(LOG_WARNING, "%s: unknown media type '%s'\n", cmd, data);
+		return -1;
+	}
+
+	channel = ast_channel_tech_pvt(chan);
+	mdata.session = channel->session;
+
+	return ast_sip_push_task_wait_serializer(channel->session->serializer, answer_prefer_write_av, &mdata);
+}
+
 int pjsip_acf_media_offer_read(struct ast_channel *chan, const char *cmd, char *data, char *buf, size_t len)
 {
 	struct ast_sip_channel_pvt *channel;
