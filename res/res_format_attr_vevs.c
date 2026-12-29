@@ -632,6 +632,8 @@ static void ast_gen_ftmp(evs_attr *codec_att, struct ast_str **str) {
   }
 }
 
+/* A single value ("bw=wb", "br=13.2") is the whole range: the upper end left over from our
+ * defaults has to go, or "bw=wb" is read as "wb-swb", which TS 26.445 A.3.1 doesn't even allow. */
 static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
   char *tmp;
   char stmp1[8];
@@ -690,6 +692,7 @@ static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
     if (scanned > 0) {
       codec_att->ftmp_range_br.a.val = ftmp_br_parse(stmp1);
       codec_att->ftmp_range_br.a.set = 1;
+      codec_att->ftmp_range_br.b.set = 0;
     }
     if (scanned > 1) {
       codec_att->ftmp_range_br.b.val = ftmp_br_parse(stmp2);
@@ -702,6 +705,7 @@ static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
     if (scanned > 0) {
       codec_att->ftmp_range_br_send.a.val = ftmp_br_parse(stmp1);
       codec_att->ftmp_range_br_send.a.set = 1;
+      codec_att->ftmp_range_br_send.b.set = 0;
     }
     if (scanned > 1) {
       codec_att->ftmp_range_br_send.b.val = ftmp_br_parse(stmp2);
@@ -714,6 +718,7 @@ static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
     if (scanned > 0) {
       codec_att->ftmp_range_br_recv.a.val = ftmp_br_parse(stmp1);
       codec_att->ftmp_range_br_recv.a.set = 1;
+      codec_att->ftmp_range_br_recv.b.set = 0;
     }
     if (scanned > 1) {
       codec_att->ftmp_range_br_recv.b.val = ftmp_br_parse(stmp2);
@@ -726,6 +731,7 @@ static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
     if (scanned > 0) {
       codec_att->ftmp_range_bw.a.val = ftmp_bw_parse(stmp1);
       codec_att->ftmp_range_bw.a.set = 1;
+      codec_att->ftmp_range_bw.b.set = 0;
     }
     if (scanned > 1) {
       codec_att->ftmp_range_bw.b.val = ftmp_bw_parse(stmp2);
@@ -738,6 +744,7 @@ static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
     if (scanned > 0) {
       codec_att->ftmp_range_bw_send.a.val = ftmp_bw_parse(stmp1);
       codec_att->ftmp_range_bw_send.a.set = 1;
+      codec_att->ftmp_range_bw_send.b.set = 0;
     }
     if (scanned > 1) {
       codec_att->ftmp_range_bw_send.b.val = ftmp_bw_parse(stmp2);
@@ -750,6 +757,7 @@ static void ast_parse_ftmp(char *attribs, evs_attr *codec_att) {
     if (scanned > 0) {
       codec_att->ftmp_range_bw_recv.a.val = ftmp_bw_parse(stmp1);
       codec_att->ftmp_range_bw_recv.a.set = 1;
+      codec_att->ftmp_range_bw_recv.b.set = 0;
     }
     if (scanned > 1) {
       codec_att->ftmp_range_bw_recv.b.val = ftmp_bw_parse(stmp2);
