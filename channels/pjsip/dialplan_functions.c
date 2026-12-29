@@ -45,6 +45,7 @@
 #include "asterisk/channel.h"
 #include "asterisk/stream.h"
 #include "asterisk/format.h"
+#include "asterisk/format_cache.h"
 #include "asterisk/dsp.h"
 #include "asterisk/pbx.h"
 #include "asterisk/res_pjsip.h"
@@ -950,6 +951,49 @@ struct media_offer_data {
 	const char *value;
 };
 
+/*!
+ * \brief Keep the EVS parameters the stream already has when PJSIP_MEDIA_OFFER replaces its formats.
+ *
+ * vowifi: on a leg created by Dial() the stream's EVS format is the one negotiated with the
+ * calling leg (br, bw, ...). A format looked up by name has our defaults, so a call whose one
+ * side is limited to e.g. br=5.9-13.2;bw=nb-wb would be offered br=5.9-24.4;bw=nb-swb on the
+ * other. When both legs then run EVS the frames are relayed unchanged, at a rate or bandwidth
+ * the first side never agreed to. Other codecs keep their defaults (AMR's
+ * mode-change-capability towards the carrier has to come from us).
+ */
+static void media_offer_keep_evs_attributes(struct ast_format_cap **caps, const struct ast_format_cap *old)
+{
+	struct ast_format *evs = NULL;
+	struct ast_format_cap *res;
+	int i;
+
+	for (i = 0; old && !evs && i < ast_format_cap_count(old); ++i) {
+		struct ast_format *format = ast_format_cap_get_format(old, i);
+
+		if (ast_format_get_codec_id(format) == ast_format_get_codec_id(ast_format_vevs)) {
+			evs = format;
+		} else {
+			ao2_ref(format, -1);
+		}
+	}
+	if (!evs) {
+		return;
+	}
+	res = ast_format_cap_alloc(AST_FORMAT_CAP_FLAG_DEFAULT);
+	for (i = 0; res && i < ast_format_cap_count(*caps); ++i) {
+		struct ast_format *format = ast_format_cap_get_format(*caps, i);
+		int is_evs = ast_format_get_codec_id(format) == ast_format_get_codec_id(evs);
+
+		ast_format_cap_append(res, is_evs ? evs : format, ast_format_cap_get_format_framing(*caps, format));
+		ao2_ref(format, -1);
+	}
+	if (res) {
+		ao2_ref(*caps, -1);
+		*caps = res;
+	}
+	ao2_ref(evs, -1);
+}
+
 static int media_offer_write_av(void *obj)
 {
 	struct media_offer_data *data = obj;
@@ -997,6 +1041,7 @@ static int media_offer_write_av(void *obj)
 		AST_MEDIA_TYPE_UNKNOWN);
 	ast_format_cap_remove_by_type(caps, data->media_type);
 	ast_format_cap_update_by_allow_disallow(caps, data->value, 1);
+	media_offer_keep_evs_attributes(&caps, ast_stream_get_formats(stream));
 	ast_stream_set_formats(stream, caps);
 	ast_stream_set_metadata(stream, "pjsip_session_refresh", "force");
 	ao2_ref(caps, -1);
