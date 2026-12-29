@@ -495,15 +495,52 @@ static struct ast_format_cap *set_incoming_call_offer_cap(
 	SCOPE_EXIT_RTN_VALUE(incoming_call_offer_cap);
 }
 
+/*!
+ * \brief The joint format that comes first in the SDP answer we sent.
+ *
+ * vowifi: the joint caps are in the endpoint's allow order, but our answer may be ordered
+ * differently (incoming_call_offer_pref=remote, PJSIP_ANSWER_PREFER). The call runs on the
+ * answer's first codec. Starting the channel on another one sends the first packets in the
+ * wrong codec, and when the first received frame corrects it the bridge keeps transcoding one
+ * direction (AMR-WB -> slin -> AMR-WB) instead of relaying the frames.
+ *
+ * \return a reference to the format, or NULL if there is none
+ */
+static struct ast_format *get_answered_format(struct ast_rtp_codecs *codecs,
+	const struct ast_format_cap *joint, const struct pjmedia_sdp_media *answer)
+{
+	unsigned int i;
+
+	for (i = 0; i < answer->desc.fmt_count; ++i) {
+		/* An answer uses the payload types of the offer, i.e. those in codecs. */
+		struct ast_format *format = ast_rtp_codecs_get_payload_format(codecs,
+			pj_strtoul(&answer->desc.fmt[i]));
+		struct ast_format *res;
+
+		if (!format) {
+			continue; /* telephone-event etc. */
+		}
+		res = ast_format_cap_get_compatible_format(joint, format);
+		ao2_ref(format, -1);
+		if (res) {
+			return res;
+		}
+	}
+	return NULL;
+}
+
+/*! \param answer Our SDP answer to \a stream, NULL if \a stream is the peer's answer */
 static int set_caps(struct ast_sip_session *session,
 	struct ast_sip_session_media *session_media,
 	struct ast_sip_session_media *session_media_transport,
 	const struct pjmedia_sdp_media *stream,
+	const struct pjmedia_sdp_media *answer,
 	int is_offer, struct ast_stream *asterisk_stream)
 {
 	RAII_VAR(struct ast_format_cap *, caps, NULL, ao2_cleanup);
 	RAII_VAR(struct ast_format_cap *, peer, NULL, ao2_cleanup);
 	RAII_VAR(struct ast_format_cap *, joint, NULL, ao2_cleanup);
+	RAII_VAR(struct ast_format *, answered, NULL, ao2_cleanup);
 	enum ast_media_type media_type = session_media->type;
 	struct ast_rtp_codecs codecs = AST_RTP_CODECS_NULL_INIT;
 	int direct_media_enabled = !ast_sockaddr_isnull(&session_media->direct_media_addr) &&
@@ -546,7 +583,11 @@ static int set_caps(struct ast_sip_session *session,
 			ast_format_cap_get_names(caps, &usbuf),
 			ast_format_cap_get_names(peer, &thembuf));
 	} else {
-		ast_rtp_codecs_set_preferred_format(&codecs, ast_format_cap_get_format(joint, 0));
+		if (answer) {
+			answered = get_answered_format(&codecs, joint, answer);
+		}
+		ast_rtp_codecs_set_preferred_format(&codecs,
+			answered ? answered : ast_format_cap_get_format(joint, 0));
 	}
 
 	if (is_offer) {
@@ -581,7 +622,7 @@ static int set_caps(struct ast_sip_session *session,
 			 * out a format that we aren't currently sending.
 			 */
 
-			best = ast_format_cap_get_best_by_type(joint, media_type);
+			best = answered ? ao2_bump(answered) : ast_format_cap_get_best_by_type(joint, media_type);
 			if (best) {
 				ast_format_cap_append(caps, best, ast_format_cap_get_framing(joint));
 				ao2_ref(best, -1);
@@ -2267,7 +2308,9 @@ static int apply_negotiated_sdp_stream(struct ast_sip_session *session,
 		enable_rtcp(session, session_media, remote_stream);
 	}
 
-	if (set_caps(session, session_media, session_media_transport, remote_stream, 0, asterisk_stream)) {
+	if (set_caps(session, session_media, session_media_transport, remote_stream,
+			pjmedia_sdp_neg_was_answer_remote(session->inv_session->neg) ? NULL : local->media[index],
+			0, asterisk_stream)) {
 		SCOPE_EXIT_RTN_VALUE(-1, "set_caps failed\n");
 	}
 
